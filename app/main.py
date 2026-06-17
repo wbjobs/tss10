@@ -4,11 +4,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.api import deidentify, annotation
 from app.api.logs import router as logs_router
+from app.api.collaboration import router as collaboration_router
 
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    description="DICOM medical image de-identification API with face blurring and annotation capabilities"
+    description="DICOM medical image de-identification API with face blurring, annotation, and collaborative review capabilities"
 )
 
 app.add_middleware(
@@ -22,6 +23,7 @@ app.add_middleware(
 app.include_router(deidentify.router)
 app.include_router(annotation.router)
 app.include_router(logs_router)
+app.include_router(collaboration_router)
 
 
 @app.get("/")
