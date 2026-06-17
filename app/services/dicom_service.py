@@ -1,6 +1,7 @@
 import io
 import uuid
-from typing import List, Tuple, Optional
+import logging
+from typing import List, Tuple, Optional, Generator, Callable
 
 import numpy as np
 from PIL import Image
@@ -176,6 +177,99 @@ class DicomService:
 
     def get_stored_image_ids(self) -> List[str]:
         return list(self._image_store.keys())
+
+    def stream_frames(self, image_id: str) -> Generator[Tuple[int, np.ndarray], None, None]:
+        self._check_available()
+        ds = self.get_image(image_id)
+        if not ds:
+            raise ValueError(f"Image {image_id} not found")
+
+        from app.services.streaming import stream_frames_from_dicom
+        yield from stream_frames_from_dicom(ds)
+
+    def get_frame(self, image_id: str, frame_index: int) -> np.ndarray:
+        self._check_available()
+        ds = self.get_image(image_id)
+        if not ds:
+            raise ValueError(f"Image {image_id} not found")
+
+        from app.services.streaming import stream_single_frame_from_dicom
+        return stream_single_frame_from_dicom(ds, frame_index)
+
+    def process_streaming_deidentify(
+        self,
+        image_id: str,
+        temp_store: object,
+        progress_callback: Optional[Callable[[int, int], None]] = None
+    ) -> "StreamProcessSummary":
+        self._check_available()
+
+        from app.services.streaming import (
+            StreamProcessSummary,
+            FrameProcessResult,
+            FrameTempStore
+        )
+        from app.services.face_detection import head_detection_service
+
+        ds = self.get_image(image_id)
+        if not ds:
+            raise ValueError(f"Image {image_id} not found")
+
+        num_frames = self.get_num_frames(ds)
+        metadata_summary = self.deidentify_metadata(ds)
+
+        detection_stats = {
+            "total_regions": 0,
+            "by_method": {"haar": 0, "morphological": 0, "hybrid": 0, "fallback": 0},
+            "fallback_count": 0,
+            "low_confidence_frames": 0,
+            "average_confidence": 0.0,
+            "confidences": []
+        }
+
+        success_count = 0
+        failed_count = 0
+
+        for frame_idx, frame in self.stream_frames(image_id):
+            try:
+                normalized = self.normalize_image(frame)
+
+                deid_frame, detection = head_detection_service.deidentify_frame(normalized)
+
+                detection_stats["total_regions"] += len(detection.regions)
+                detection_stats["by_method"][detection.method] = detection_stats["by_method"].get(detection.method, 0) + 1
+                if detection.fallback_used:
+                    detection_stats["fallback_count"] += 1
+                if detection.confidence < 0.60:
+                    detection_stats["low_confidence_frames"] += 1
+                detection_stats["confidences"].append(detection.confidence)
+
+                temp_store.save_frame(frame_idx, deid_frame)
+                success_count += 1
+
+                if progress_callback:
+                    progress_callback(frame_idx + 1, num_frames)
+
+            except Exception as e:
+                logger = logging.getLogger(__name__)
+                logger.error(f"Failed to process frame {frame_idx}: {e}")
+                failed_count += 1
+
+        if detection_stats["confidences"]:
+            detection_stats["average_confidence"] = sum(detection_stats["confidences"]) / len(detection_stats["confidences"])
+        detection_stats["confidences"] = detection_stats["confidences"][:100]
+
+        return StreamProcessSummary(
+            image_id=image_id,
+            total_frames=num_frames,
+            processed_frames=success_count + failed_count,
+            success_frames=success_count,
+            failed_frames=failed_count,
+            temp_dir=temp_store.session_dir,
+            output_files=[p for _, p in temp_store.get_all_frame_paths()],
+            metadata_summary=metadata_summary,
+            detection_stats=detection_stats
+        )
 
 
 dicom_service = DicomService()
